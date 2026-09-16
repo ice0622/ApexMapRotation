@@ -3,7 +3,12 @@
 // API は「今の枠」と「次の枠」しか返さない（時刻指定のクエリは無い）ので、実行のたびに
 // 返ってきた枠を Actions のキャッシュへ貯め、1日分をそこから組み立てる。
 // 実測した枠はそのまま使い、まだ実測していない枠だけを循環順から外挿する。
-// 循環順そのものも実測の並びから毎回導出するので、人が定数を直す必要は無い。
+//
+// 外挿に使う循環順は3段構え:
+//   1. 実測が一周ぶん貯まっていれば、そこから読み取ったもの（いちばん確か）
+//   2. 足りなければ、設定してある既知の並び（KNOWN_ROTATION / RANKED_ROTATION）。
+//      ただし実測と矛盾しないことを検算してから使う
+//   3. どちらも使えなければ外挿しない。実測できている枠だけを出す
 //
 // 投稿するかどうかは「組み立てた文面が前回と違うか」だけで決める。
 //   同じ日・同じ内容 → 文面が同一 → 投稿しない
@@ -24,10 +29,11 @@ import { readMemory, writeMemory } from '../lib/memory.ts';
 import { getMockRotation } from '../lib/mockRotation.ts';
 import {
   buildDaySchedule,
-  deriveCycle,
   jstDayStart,
   recordSlots,
+  resolveCycle,
   DAY_MS,
+  KNOWN_ROTATION,
 } from '../lib/rotation.ts';
 import { buildScheduleMessage, twitterWeight, TWITTER_LIMIT } from '../lib/messages.ts';
 
@@ -37,16 +43,27 @@ const MIN_RECHECK_MS = 5 * 60_000;
 type Config = {
   apiKey: string;
   webhook: string;
+  knownRotation: string[];
   useMock: boolean;
   force: boolean;
   dryRun: boolean;
 };
+
+// 既知の並び。RANKED_ROTATION（リポジトリ変数）で上書きできる。
+// シーズンが変わったとき、コードを直して deploy しなくても Settings から直せる。
+//   RANKED_ROTATION="World's Edge,Olympus,Broken Moon"
+function loadKnownRotation(): string[] {
+  const override = (process.env.RANKED_ROTATION ?? '').trim();
+  if (override === '') return [...KNOWN_ROTATION];
+  return override.split(',').map((map) => map.trim()).filter((map) => map.length > 0);
+}
 
 function loadConfig(): Config {
   const apiKey = (process.env.APEX_API_KEY ?? '').trim();
   return {
     apiKey,
     webhook: (process.env.DISCORD_WEBHOOK_URL ?? '').trim(),
+    knownRotation: loadKnownRotation(),
     // API キーが未設定なら、明示指定が無くても自動でモックにフォールバックする。
     useMock: process.env.USE_MOCK === 'true' || apiKey === '',
     force: process.env.FORCE === 'true',
@@ -91,8 +108,15 @@ async function main(): Promise<number> {
     rotation.next === null ? [rotation.current] : [rotation.current, rotation.next],
     nowMs,
   );
-  const cycle = deriveCycle(measured);
+  const resolved = resolveCycle(measured, cfg.knownRotation);
+  if (resolved?.stale === true) {
+    console.warn(
+      `警告: 設定の並び [${cfg.knownRotation.join(' -> ')}] が実測と食い違っています。` +
+        `実測の [${resolved.cycle.join(' -> ')}] を使います。KNOWN_ROTATION を更新してください。`,
+    );
+  }
 
+  const cycle = resolved?.cycle ?? null;
   const schedule = buildDaySchedule({ rotation, recorded: measured, cycle, dayStartMs });
   for (const warning of schedule.warnings) console.warn(`警告: ${warning}`);
 
@@ -113,7 +137,7 @@ async function main(): Promise<number> {
     `枠数=${schedule.slots.length}（実測${schedule.measuredCount} / 外挿${schedule.slots.length - schedule.measuredCount}） / ` +
       `枠長=${schedule.slotMinutes}分 / 記録=${measured.length}枠 / ` +
       `観測=${rotation.current.map} -> ${rotation.next?.map ?? '(next なし)'} / ` +
-      `並び=${cycle === null ? '判別中' : `[${cycle.join(' -> ')}]`}`,
+      `並び=${resolved === null ? '判別中' : `[${resolved.cycle.join(' -> ')}]（${resolved.source === 'measured' ? '実測から導出' : '設定・実測と一致'}）`}`,
   );
 
   // 出す内容が前回と同じなら投稿しない。この1行で「同じ日は1回だけ」も

@@ -18,7 +18,7 @@ import type { RankedRotation, RotationSlot } from './apexApi.ts';
 import { emptyMemory, parseMemory } from './memory.ts';
 import type { Memory } from './memory.ts';
 import { buildScheduleMessage } from './messages.ts';
-import { buildDaySchedule, deriveCycle, jstDayStart, recordSlots } from './rotation.ts';
+import { buildDaySchedule, jstDayStart, recordSlots, resolveCycle } from './rotation.ts';
 
 const DAY_START = jstDayStart(Date.UTC(2026, 8, 16, 3, 0)); // 2026-09-16 00:00 JST
 const SLOT_MS = 270 * 60_000; // ログの実測値（4.5時間）
@@ -42,13 +42,14 @@ function runOnce(
   memory: Memory,
   rotation: RankedRotation,
   nowMs: number,
+  configured: string[] = [],
 ): { memory: Memory; message: string; cycle: string[] | null } {
   const measured = recordSlots(
     memory.measured,
     rotation.next === null ? [rotation.current] : [rotation.current, rotation.next],
     nowMs,
   );
-  const cycle = deriveCycle(measured);
+  const cycle = resolveCycle(measured, configured)?.cycle ?? null;
   const schedule = buildDaySchedule({ rotation, recorded: measured, cycle, dayStartMs: DAY_START });
   const message = buildScheduleMessage(schedule.slots, DAY_START, schedule.partial);
   const next: Memory = { measured, lastMessage: message, nextCheckMs: rotation.current.endMs };
@@ -66,13 +67,31 @@ const TIMELINE: Array<{ label: string; rotation: RankedRotation; nowMs: number }
   { label: '9/16 夕方', rotation: { current: slot("World's Edge", '15:30'), next: slot('Olympus', '20:00') }, nowMs: at('15:30') },
 ];
 
-function replay(upTo: number): { memory: Memory; message: string; cycle: string[] | null } {
+function replay(
+  upTo: number,
+  configured: string[] = [],
+): { memory: Memory; message: string; cycle: string[] | null } {
   let state = { memory: emptyMemory(), message: '', cycle: null as string[] | null };
   for (const step of TIMELINE.slice(0, upTo)) {
-    state = runOnce(state.memory, step.rotation, step.nowMs);
+    state = runOnce(state.memory, step.rotation, step.nowMs, configured);
   }
   return state;
 }
+
+// 新シーズンの並び。人が KNOWN_ROTATION / RANKED_ROTATION に入れる想定の値。
+const NEW_CONFIG = ["World's Edge", 'Olympus', 'Broken Moon'];
+// 前シーズンの並び。入れっぱなしで古くなった設定。
+const STALE_CONFIG = ["World's Edge", 'Storm Point', 'E-District'];
+
+const FULL_DAY = [
+  HEADER,
+  '21:30-02:00 Eディストリクト',
+  '02:00-06:30 ワールズエッジ',
+  '06:30-11:00 オリンパス',
+  '11:00-15:30 ブロークンムーン',
+  '15:30-20:00 ワールズエッジ',
+  '20:00-00:30 オリンパス',
+].join('\n');
 
 describe('2026-09-16 ローテーション入れ替わり', () => {
   test('実測した枠だけが増えていき、間違った枠は一度も出ない', () => {
@@ -145,5 +164,31 @@ describe('2026-09-16 ローテーション入れ替わり', () => {
     });
     assert.equal(withoutRecord.slots[0].map, 'Broken Moon', '記録が無ければ外挿でこうなる');
     assert.equal(memory.measured[0].map, 'E-District', '記録が残っていれば実測が勝つ');
+  });
+});
+
+describe('2026-09-16 既知の並びを設定してある場合', () => {
+  test('2回目（03:40）の時点で、1日分がすべて正しく出る', () => {
+    // 実測3枠 + 設定からの外挿3枠。実測が一周ぶん貯まるのを待たなくてよい。
+    assert.equal(replay(2, NEW_CONFIG).message, FULL_DAY);
+  });
+
+  test('壊れていた回（11:56）も1日分が正しく出る', () => {
+    assert.equal(replay(4, NEW_CONFIG).message, FULL_DAY);
+  });
+
+  test('古い設定は使われない（実測と矛盾するため）', () => {
+    // これが 2026-09-16 の事故の中身。設定が古いときは外挿せず実測だけを出す。
+    for (let upTo = 2; upTo <= TIMELINE.length; upTo += 1) {
+      const { message } = replay(upTo, STALE_CONFIG);
+      assert.doesNotMatch(message, /ストームポイント/, `${TIMELINE[upTo - 1].label} の回`);
+      assert.equal(message, replay(upTo).message, '設定が無いときと同じ出力になる');
+    }
+  });
+
+  test('設定が古くても、実測が貯まれば実測側で1日分に戻る', () => {
+    const { message, cycle } = replay(5, STALE_CONFIG);
+    assert.deepEqual(cycle, ['Broken Moon', "World's Edge", 'Olympus']);
+    assert.equal(message, FULL_DAY);
   });
 });

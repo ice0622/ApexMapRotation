@@ -15,6 +15,24 @@
 
 import type { RankedRotation, RotationSlot } from './apexApi.ts';
 
+// ---------------------------------------------------------------------------
+// 既知のローテーション（人が書き換える設定）
+// ---------------------------------------------------------------------------
+//
+// シーズンで顔ぶれが変わったらここを直す。直した時点から1日分が出せるようになり、
+// 実測が一周ぶん貯まるのを待たなくてよい。
+//
+// 使う前に必ず実測と検算する（verifyCycle）。矛盾したら使わない。
+// 「設定してあるから正しいはず」で実測を上書きしたのが 2026-09-16 の事故だった。
+// だから古いまま放置しても誤った投稿にはならない。そのぶん1日分を出せない期間が
+// 伸びるだけで、実測が貯まれば deriveCycle 側が勝手に追いつく。
+//
+// 現在の値は 2026-09-16 の実測から確定したもの:
+//   World's Edge -> Olympus（03:40 の観測）
+//   Olympus -> Broken Moon（06:53 の観測）
+//   Broken Moon -> World's Edge（11:56 の観測）
+export const KNOWN_ROTATION = ["World's Edge", 'Olympus', 'Broken Moon'];
+
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Asia/Tokyo はサマータイムが無いので固定オフセットで正確に計算できる。
@@ -78,6 +96,67 @@ function latestContiguousRun(recorded: readonly RotationSlot[]): RotationSlot[] 
     run.unshift(slot);
   }
   return run;
+}
+
+// 設定した並びが、実測した枠を新しいほうから何組ぶん説明できるかを数える。
+//
+// 説明できない組に当たったら、そこで止めて数え終える。その一致しない組は
+// 「設定が古い」か「シーズンの切れ目」のどちらかで、記録だけからは区別できない。
+// 区別しようとせず、新しい側が何組そろっているかだけを見る。
+//
+//   実測 E-District -> WE -> Olympus -> BM -> WE   設定 [WE, Olympus, BM]
+//        └ 設定に無い ┘ ← ここで止める    └ 3組そろっている ┘  → 使える
+//
+//   同じ実測に対して、前シーズンの設定 [WE, Storm Point, E-District] なら
+//   いちばん新しい BM -> WE の時点で説明できず 0 組。→ 使わない
+export function confirmedAdjacencies(
+  cycle: readonly string[],
+  recorded: readonly RotationSlot[],
+): number {
+  if (cycle.length < MIN_CYCLE_LENGTH) return 0;
+  const run = latestContiguousRun(recorded);
+
+  let confirmed = 0;
+  for (let i = run.length - 1; i >= 1; i -= 1) {
+    const from = cycle.indexOf(run[i - 1].map);
+    if (from < 0 || cycle[(from + 1) % cycle.length] !== run[i].map) break;
+    confirmed += 1;
+  }
+  return confirmed;
+}
+
+// 外挿に使ってよい設定として認めるのに必要な、実測との一致組数。
+// 1組（＝今の枠と次の枠のつながり）そろっていれば、その設定は少なくとも
+// いま目の前で起きていることを説明できている。
+const REQUIRED_CONFIG_MATCHES = 1;
+
+export type CycleSource = 'measured' | 'configured';
+export type ResolvedCycle = { cycle: string[]; source: CycleSource; stale: boolean } | null;
+
+// 外挿に使う循環順を決める。使えるものが無ければ null。
+//
+// 実測から読み取れた並びを最優先する。設定は実測が足りないあいだの繋ぎでしかない。
+// 両方あって食い違う場合は実測を採り、stale を立てて設定の更新を促す。
+export function resolveCycle(
+  recorded: readonly RotationSlot[],
+  configured: readonly string[],
+): ResolvedCycle {
+  const measured = deriveCycle(recorded);
+  if (measured !== null) {
+    return { cycle: measured, source: 'measured', stale: !sameCycle(measured, configured) };
+  }
+  if (confirmedAdjacencies(configured, recorded) >= REQUIRED_CONFIG_MATCHES) {
+    return { cycle: [...configured], source: 'configured', stale: false };
+  }
+  return null;
+}
+
+// 同じ循環順か（書き出しの開始位置が違っても同じとみなす）。
+function sameCycle(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const pivot = b.indexOf(a[0]);
+  if (pivot < 0) return false;
+  return a.every((map, i) => map === b[(pivot + i) % b.length]);
 }
 
 // 周期 n を認めるのに必要な「n枠前と同じマップだった」の確認回数。

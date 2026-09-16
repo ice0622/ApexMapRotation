@@ -7,11 +7,14 @@ import assert from 'node:assert/strict';
 import type { RotationSlot } from './apexApi.ts';
 import {
   buildDaySchedule,
+  confirmedAdjacencies,
   deriveCycle,
   jstDateKey,
   jstDayStart,
   recordSlots,
+  resolveCycle,
   DAY_MS,
+  KNOWN_ROTATION,
 } from './rotation.ts';
 
 // 2026-09-16 00:00 JST。
@@ -276,5 +279,91 @@ describe('buildDaySchedule', () => {
     for (const s of schedule.slots) {
       assert.ok(s.endMs > DAY_START && s.startMs < DAY_START + DAY_MS, `はみ出し: ${s.map}`);
     }
+  });
+});
+
+describe('confirmedAdjacencies', () => {
+  // 2026-09-16 の実測列。先頭の E-District は前シーズンの最後の枠。
+  const measured = run(['E-District', "World's Edge", 'Olympus', 'Broken Moon', "World's Edge"], -150);
+
+  test('新しいほうから、設定が説明できる組数を数える', () => {
+    // 新シーズンの並び。E-District に当たるまでの3組を説明できる。
+    assert.equal(confirmedAdjacencies(["World's Edge", 'Olympus', 'Broken Moon'], measured), 3);
+  });
+
+  test('前シーズンの設定は、いちばん新しい組すら説明できない', () => {
+    // 2026-09-16 に実測を上書きして誤投稿の原因になった並び。
+    assert.equal(confirmedAdjacencies(["World's Edge", 'Storm Point', 'E-District'], measured), 0);
+  });
+
+  test('順序だけ違う設定も説明できない', () => {
+    assert.equal(confirmedAdjacencies(["World's Edge", 'Broken Moon', 'Olympus'], measured), 0);
+  });
+
+  test('実測が current / next の2枠だけでも1組は数えられる', () => {
+    const justTwo = run(['Broken Moon', "World's Edge"], 660);
+    assert.equal(confirmedAdjacencies(["World's Edge", 'Olympus', 'Broken Moon'], justTwo), 1);
+  });
+
+  test('実測が無ければ0', () => {
+    assert.equal(confirmedAdjacencies(["World's Edge", 'Olympus', 'Broken Moon'], []), 0);
+  });
+});
+
+describe('resolveCycle', () => {
+  const CONFIG = ["World's Edge", 'Olympus', 'Broken Moon'];
+
+  test('実測から読み取れていれば、それを使う', () => {
+    const measured = run(['Broken Moon', "World's Edge", 'Olympus', 'Broken Moon', "World's Edge"]);
+    const resolved = resolveCycle(measured, CONFIG);
+    assert.equal(resolved?.source, 'measured');
+    assert.deepEqual(resolved?.cycle, ['Olympus', 'Broken Moon', "World's Edge"]);
+    assert.equal(resolved?.stale, false, '設定と同じ循環なので更新不要');
+  });
+
+  test('実測が足りなければ、検算を通った設定を使う', () => {
+    const measured = run(['Broken Moon', "World's Edge"], 660);
+    const resolved = resolveCycle(measured, CONFIG);
+    assert.equal(resolved?.source, 'configured');
+    assert.deepEqual(resolved?.cycle, CONFIG);
+  });
+
+  test('実測と矛盾する設定は使わない', () => {
+    // 2026-09-16 11:56 の状況に、前シーズンの設定を与える。
+    const measured = run(['E-District', "World's Edge", 'Olympus', 'Broken Moon', "World's Edge"], -150);
+    assert.equal(resolveCycle(measured, ["World's Edge", 'Storm Point', 'E-District']), null);
+  });
+
+  test('実測が1枠だけなら設定を使わない（つながりを確認できない）', () => {
+    assert.equal(resolveCycle(run(['Broken Moon'], 660), CONFIG), null);
+  });
+
+  test('設定が空でも落ちない', () => {
+    assert.equal(resolveCycle(run(['Broken Moon', "World's Edge"], 660), []), null);
+  });
+
+  test('実測と設定が食い違ったら、実測を採って stale を立てる', () => {
+    const measured = run(['A', 'B', 'C', 'A', 'B']);
+    const resolved = resolveCycle(measured, CONFIG);
+    assert.equal(resolved?.source, 'measured');
+    assert.equal(resolved?.stale, true, '設定の更新を促す');
+  });
+
+  test('循環の書き出し開始位置が違うだけなら stale にしない', () => {
+    const measured = run(['Broken Moon', "World's Edge", 'Olympus', 'Broken Moon', "World's Edge"]);
+    assert.equal(resolveCycle(measured, CONFIG)?.stale, false);
+  });
+});
+
+describe('KNOWN_ROTATION', () => {
+  test('循環として成り立つ長さで、重複が無い', () => {
+    assert.ok(KNOWN_ROTATION.length >= 2);
+    assert.equal(new Set(KNOWN_ROTATION).size, KNOWN_ROTATION.length);
+  });
+
+  test('2026-09-16 の実測をすべて説明できる', () => {
+    // 03:40 / 06:53 / 11:56 の観測から確定した並び。
+    const measured = run(["World's Edge", 'Olympus', 'Broken Moon', "World's Edge"], 120);
+    assert.equal(confirmedAdjacencies(KNOWN_ROTATION, measured), 3);
   });
 });

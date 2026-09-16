@@ -60,6 +60,11 @@ jobs:
         env:
           APEX_API_KEY: ${{ secrets.APEX_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          # 既知のローテーション。未設定ならコードの KNOWN_ROTATION を使う。
+          # Settings > Secrets and variables > Actions > Variables で
+          # RANKED_ROTATION="World's Edge,Olympus,Broken Moon" のように設定すると、
+          # シーズンが変わったときコードを直さずに追従できる。
+          RANKED_ROTATION: ${{ vars.RANKED_ROTATION }}
           # schedule では inputs が null になるため既定値へフォールバック。
           USE_MOCK: ${{ inputs.use_mock && 'true' || '' }}
           FORCE: ${{ inputs.force && 'true' || '' }}
