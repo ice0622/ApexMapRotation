@@ -1,13 +1,13 @@
 // Apex Legends ランクマップの「1日のスケジュール」を Discord へ投稿するジョブ。
 //
-// API は「今の枠」と「次の枠」しか返さないので、残りの枠は rotation.ts で外挿する。
-// 外挿に使う並びは Actions のキャッシュに覚えており、実行のたびに観測で検算・更新する。
-// ランクの順序は変わらずマップの顔ぶれだけが入れ替わるため、1回の観測で置き換えを
-// 特定でき、枠が変わった瞬間に自動復旧する。人が定数を直す必要は無い。
+// API は「今の枠」と「次の枠」しか返さない（時刻指定のクエリは無い）ので、実行のたびに
+// 返ってきた枠を Actions のキャッシュへ貯め、1日分をそこから組み立てる。
+// 実測した枠はそのまま使い、まだ実測していない枠だけを循環順から外挿する。
+// 循環順そのものも実測の並びから毎回導出するので、人が定数を直す必要は無い。
 //
 // 投稿するかどうかは「組み立てた文面が前回と違うか」だけで決める。
-//   同じ日・同じ並び → 文面が同一 → 投稿しない
-//   顔ぶれが変わった / 判別中から判明した / 日付が変わった → 文面が変わる → 投稿する
+//   同じ日・同じ内容 → 文面が同一 → 投稿しない
+//   実測枠が増えた / 循環順が読めた / 日付が変わった → 文面が変わる → 投稿する
 //
 // cron は毎時だが、覚えている枠の終了時刻を過ぎるまでは API を叩かない。
 // 結果、API 呼び出しは「枠が変わるたび＋日付が変わるとき」の1日6〜7回で済む。
@@ -23,11 +23,11 @@ import { sendDiscordNotification } from '../lib/discord.ts';
 import { readMemory, writeMemory } from '../lib/memory.ts';
 import { getMockRotation } from '../lib/mockRotation.ts';
 import {
-  applyObservation,
   buildDaySchedule,
+  deriveCycle,
   jstDayStart,
+  recordSlots,
   DAY_MS,
-  INITIAL_ROTATION,
 } from '../lib/rotation.ts';
 import { buildScheduleMessage, twitterWeight, TWITTER_LIMIT } from '../lib/messages.ts';
 
@@ -66,7 +66,7 @@ async function main(): Promise<number> {
 
   const nowMs = Date.now();
   const dayStartMs = jstDayStart(nowMs);
-  const memory = await readMemory(INITIAL_ROTATION);
+  const memory = await readMemory();
 
   // 枠も日付も変わっていなければ、出す内容は前回と同じにしかならない。API を叩かない。
   if (nowMs < memory.nextCheckMs && !cfg.force) {
@@ -84,12 +84,16 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  // 観測で並びを検算・更新する。顔ぶれが変わっていればここで自動的に直る。
-  const update = applyObservation(memory, rotation.current.map, rotation.next?.map ?? null);
-  if (update.note !== null) console.warn(`警告: ${update.note}`);
+  // 今回返ってきた枠を記録へ取り込み、その並びから循環順を読み直す。
+  // 顔ぶれが変わっていれば、新しい枠が一周ぶん貯まった時点で自動的に切り替わる。
+  const measured = recordSlots(
+    memory.measured,
+    rotation.next === null ? [rotation.current] : [rotation.current, rotation.next],
+    nowMs,
+  );
+  const cycle = deriveCycle(measured);
 
-  const cycle = update.cycle.length >= 2 ? update.cycle : null;
-  const schedule = buildDaySchedule({ rotation, cycle, dayStartMs });
+  const schedule = buildDaySchedule({ rotation, recorded: measured, cycle, dayStartMs });
   for (const warning of schedule.warnings) console.warn(`警告: ${warning}`);
 
   const message = buildScheduleMessage(schedule.slots, dayStartMs, schedule.partial);
@@ -100,17 +104,16 @@ async function main(): Promise<number> {
     nowMs + MIN_RECHECK_MS,
   );
   const nextMemory = {
-    cycle: update.cycle,
-    observed: update.observed,
-    provisional: update.provisional,
+    measured,
     lastMessage: memory.lastMessage,
     nextCheckMs,
   };
 
   console.log(
-    `枠数=${schedule.slots.length} / 枠長=${schedule.slotMinutes}分 / ` +
+    `枠数=${schedule.slots.length}（実測${schedule.measuredCount} / 外挿${schedule.slots.length - schedule.measuredCount}） / ` +
+      `枠長=${schedule.slotMinutes}分 / 記録=${measured.length}枠 / ` +
       `観測=${rotation.current.map} -> ${rotation.next?.map ?? '(next なし)'} / ` +
-      `並び=${cycle === null ? '判別中' : `[${cycle.join(' -> ')}]${update.provisional ? '（暫定）' : ''}`}`,
+      `並び=${cycle === null ? '判別中' : `[${cycle.join(' -> ')}]`}`,
   );
 
   // 出す内容が前回と同じなら投稿しない。この1行で「同じ日は1回だけ」も
@@ -146,7 +149,7 @@ async function main(): Promise<number> {
 
   await writeMemory({ ...nextMemory, lastMessage: message });
   await signalChanged();
-  console.log(`投稿しました（${schedule.slots.length}枠${schedule.partial ? '・確定分のみ' : ''}）。`);
+  console.log(`投稿しました（${schedule.slots.length}枠${schedule.partial ? '・分かっている分のみ' : ''}）。`);
   return 0;
 }
 

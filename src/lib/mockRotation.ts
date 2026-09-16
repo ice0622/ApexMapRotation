@@ -3,21 +3,25 @@
 //
 // 前日22時を起点に枠を並べ、実行時刻を含む枠を current とする。
 // 0時に実行すれば「前日22:00 開始の枠」が current になり、本番と同じ形になる。
-// 並びは INITIAL_ROTATION の記載順をそのまま使う。別に持つと、モックで動かしたときだけ
-// 照合が警告を出してしまい、本当のずれと見分けがつかなくなる。
+//
+// この並びはモック専用で、本番の外挿には一切使われない（本番の並びは観測から学ぶ）。
+// 「キャッシュが空のときの初期値」としては使わない。使うと、キャッシュを失った回に
+// ここのマップ名がそのまま本番の投稿へ出る。
 
 import type { RankedRotation, RotationSlot } from './apexApi.ts';
-import { INITIAL_ROTATION } from './rotation.ts';
 
 // 既定の枠長。MOCK_SLOT_MINUTES で上書きでき、枠が短いときの短縮形も試せる。
 const MOCK_SLOT_MINUTES = 270;
+
+// モックの既定の並び。
+const DEFAULT_MOCK_POOL = ['Broken Moon', "World's Edge", 'Olympus'];
 
 // MOCK_POOL でモック側の並びだけを差し替えられる。覚えている並びと食い違う状態を
 // 作れるので、シーズンでマップ構成が変わった日の挙動をローカルで確認できる。
 //   MOCK_POOL="Broken Moon,Storm Point,E-District" npm run post:dry
 function mockPool(): string[] {
   const override = (process.env.MOCK_POOL ?? '').trim();
-  if (override === '') return INITIAL_ROTATION;
+  if (override === '') return DEFAULT_MOCK_POOL;
   return override.split(',').map((map) => map.trim()).filter((map) => map.length > 0);
 }
 

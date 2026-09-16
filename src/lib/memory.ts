@@ -1,64 +1,77 @@
 // ジョブが実行をまたいで覚えておくこと。
 //
 // リポジトリにはコミットせず Actions のキャッシュに置く。毎日変わる値なので
-// コミットすると履歴が膨らむ一方、失っても数時間で学習し直せるためである。
+// コミットすると履歴が膨らむ一方、失っても数日の観測で貯め直せるためである。
 //
-// 覚えるのは4つ:
-//   cycle        … 現時点で最良のローテーションの並び。これが生きている値で、
-//                  コードの INITIAL_ROTATION はキャッシュが空のときの種でしかない
-//   observed     … 並びを判別できないときに貯める観測（map -> 次のmap）
-//   provisional  … 置き換え仮説で組んだ直後で、まだ裏が取れていない状態
+// 覚えるのは3つ:
+//   measured     … API が実測した枠。絶対時刻つきの事実で、これが唯一の一次データ
 //   lastMessage  … 最後に投稿した文面。これと違う文面ができたときだけ投稿する
 //   nextCheckMs  … この時刻を過ぎるまでは何も変わりようがないので API を叩かない
+//
+// 循環順（マップの並び）は覚えない。measured から毎回導出する。
+// 解釈を保存すると「どこまでが事実だったか」が失われ、復元のときに事実と区別できなくなる。
+// 2026-09-16 の誤投稿はまさにそれで、保存してあった並びが実測を上書きした。
+// 導出しかしないなら、記録が古くても間違った並びが復活する経路が無い。
 
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 
-const MEMORY_PATH = fileURLToPath(new URL('../../.cache/memory.json', import.meta.url));
+import type { RotationSlot } from './apexApi.ts';
+
+export const MEMORY_PATH = fileURLToPath(new URL('../../.cache/memory.json', import.meta.url));
 
 export type Memory = {
-  cycle: string[];
-  observed: Record<string, string>;
-  provisional: boolean;
+  measured: RotationSlot[];
   lastMessage: string;
   nextCheckMs: number;
 };
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((v) => typeof v === 'string' && v.length > 0);
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
 }
 
-function parseObserved(raw: unknown): Record<string, string> {
-  if (raw === null || typeof raw !== 'object') return {};
-  const observed: Record<string, string> = {};
-  for (const [map, next] of Object.entries(raw as Record<string, unknown>)) {
-    if (map.length > 0 && typeof next === 'string' && next.length > 0) observed[map] = next;
+// 記録された枠を復元する。形が合わないものは黙って落とす。
+// 中途半端に直すより落としたほうがよい。枠は毎回の実行で貯め直せるが、
+// 壊れた枠を1つ通すと、それを含んだ1日分が投稿へ出てしまう。
+function parseSlots(raw: unknown): RotationSlot[] {
+  if (!Array.isArray(raw)) return [];
+  const slots: RotationSlot[] = [];
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue;
+    const { map, startMs, endMs } = item as Record<string, unknown>;
+    if (typeof map !== 'string' || map.length === 0) continue;
+    if (!isFiniteNumber(startMs) || !isFiniteNumber(endMs) || endMs <= startMs) continue;
+    slots.push({ map, startMs, endMs });
   }
-  return observed;
+  return slots.sort((a, b) => a.startMs - b.startMs);
 }
 
-// 記録が無い・壊れている場合は fallbackCycle（コードの種）で始める。
-// ここでクラッシュさせると投稿ごと落ちるので、必ず動く形に倒す。
-export async function readMemory(fallbackCycle: string[]): Promise<Memory> {
-  const empty: Memory = {
-    cycle: [...fallbackCycle],
-    observed: {},
-    provisional: false,
-    lastMessage: '',
-    nextCheckMs: 0,
+// 何も覚えていない状態。
+export function emptyMemory(): Memory {
+  return { measured: [], lastMessage: '', nextCheckMs: 0 };
+}
+
+// JSON から復元する。ファイル読み込みと切り離してあるのは、復元の判断（どこまでを
+// 「覚えていた」と認めるか）がこのモジュールで唯一まちがえると実害が出る部分で、
+// そこだけをテストで固定したいからである。
+export function parseMemory(raw: unknown): Memory {
+  if (raw === null || typeof raw !== 'object') return emptyMemory();
+  const parsed = raw as Record<string, unknown>;
+  return {
+    measured: parseSlots(parsed.measured),
+    lastMessage: typeof parsed.lastMessage === 'string' ? parsed.lastMessage : '',
+    nextCheckMs: isFiniteNumber(parsed.nextCheckMs) ? parsed.nextCheckMs : 0,
   };
+}
+
+// 記録が無い・壊れている場合は何も覚えていない状態で始める。
+// ここでクラッシュさせると投稿ごと落ちるので、必ず動く形に倒す。
+export async function readMemory(): Promise<Memory> {
   try {
-    const parsed = JSON.parse(await readFile(MEMORY_PATH, 'utf8')) as Partial<Memory>;
-    return {
-      cycle: isStringArray(parsed?.cycle) && parsed.cycle.length >= 2 ? parsed.cycle : empty.cycle,
-      observed: parseObserved(parsed?.observed),
-      provisional: parsed?.provisional === true,
-      lastMessage: typeof parsed?.lastMessage === 'string' ? parsed.lastMessage : '',
-      nextCheckMs: typeof parsed?.nextCheckMs === 'number' ? parsed.nextCheckMs : 0,
-    };
+    return parseMemory(JSON.parse(await readFile(MEMORY_PATH, 'utf8')));
   } catch {
-    return empty;
+    return emptyMemory();
   }
 }
 
