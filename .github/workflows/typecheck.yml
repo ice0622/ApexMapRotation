@@ -1,4 +1,4 @@
-name: Type check
+name: Check
 
 on:
   push:
@@ -37,3 +37,7 @@ jobs:
 
       - name: Type check
         run: npm run typecheck
+
+      # node:test をそのまま使う（追加の依存パッケージは入れない）。
+      - name: Test
+        run: npm test

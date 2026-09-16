@@ -11,7 +11,8 @@
     "post": "node --env-file-if-exists=.env src/jobs/postSchedule.ts",
     "post:mock": "USE_MOCK=true node --env-file-if-exists=.env src/jobs/postSchedule.ts",
     "post:dry": "DRY_RUN=true node --env-file-if-exists=.env src/jobs/postSchedule.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"src/**/*.test.ts\""
   },
   "license": "MIT",
   "devDependencies": {
